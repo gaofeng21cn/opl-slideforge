@@ -18,4 +18,5 @@ native = ["Pillow", "python-pptx", "pypdf", "zxing-cpp", "playwright"]
 where = ["python"]
 
 [tool.pytest.ini_options]
+norecursedirs = [".*", ".local", ".worktrees", "dist", "build", "node_modules", ".venv*"]
 cache_dir = "/tmp/redcube-ai-pytest-cache"
