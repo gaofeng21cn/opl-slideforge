@@ -15,7 +15,7 @@ test('source CI stays on per-change and manual triggers without scheduled qualif
   assert.doesNotMatch(workflow, /schedule:/);
   assert.match(
     workflow,
-    /concurrency:\n\s+group: \$\{\{ github\.workflow \}\}-\$\{\{ github\.ref \}\}\n\s+cancel-in-progress: true/,
+    /concurrency:\n\s+group: \$\{\{ github\.workflow \}\}-\$\{\{ github\.event\.pull_request\.number \|\| github\.ref \}\}\n\s+cancel-in-progress: \$\{\{ github\.ref != 'refs\/heads\/main' \}\}/,
   );
 
   for (const contractPath of [
