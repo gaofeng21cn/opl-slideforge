@@ -7,6 +7,8 @@ updates:
       day: monday
       time: "03:00"
       timezone: Asia/Shanghai
+    cooldown:
+      default-days: 5
     groups:
       github-actions:
         patterns:
@@ -20,6 +22,8 @@ updates:
       day: monday
       time: "03:00"
       timezone: Asia/Shanghai
+    cooldown:
+      default-days: 5
     groups:
       npm-minor-patch:
         applies-to: version-updates
@@ -38,6 +42,8 @@ updates:
       day: monday
       time: "03:00"
       timezone: Asia/Shanghai
+    cooldown:
+      default-days: 5
     groups:
       pip-minor-patch:
         applies-to: version-updates
@@ -61,3 +67,5 @@ updates:
         versions:
           - ">= 25, < 26"
     open-pull-requests-limit: 1
+    cooldown:
+      default-days: 5
