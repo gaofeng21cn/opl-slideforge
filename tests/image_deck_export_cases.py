@@ -270,6 +270,47 @@ class ImageDeckExport(unittest.TestCase):
         self.assertEqual(self.pptx.read_bytes(), sentinel_pptx)
         self.assertEqual(self.pdf.read_bytes(), sentinel_pdf)
 
+    def test_inv_s07_02_atomic_dual_export_rolls_back_on_second_replace_failure_and_cross_dir(self):
+        from unittest.mock import patch
+        from redcube_ai.native_helpers.ppt_deck.export import _commit_artifact_pairs_atomic
+
+        dir_a = self.root / 'dir_a'
+        dir_b = self.root / 'dir_b'
+        dir_a.mkdir()
+        dir_b.mkdir()
+        dest_pptx = dir_a / 'deck.pptx'
+        dest_pdf = dir_b / 'deck.pdf'
+        dest_pptx.write_bytes(b'PPTX_V0')
+        dest_pdf.write_bytes(b'PDF_V0')
+        staged_pptx = dir_a / '.deck.pptx.stage'
+        staged_pdf = dir_b / '.deck.pdf.stage'
+        staged_pptx.write_bytes(b'PPTX_V1')
+        staged_pdf.write_bytes(b'PDF_V1')
+
+        real_replace = __import__('os').replace
+        calls = {'n': 0}
+
+        def fail_second_dest_replace(src, dst):
+            if Path(dst) == dest_pdf:
+                calls['n'] += 1
+                raise OSError('simulated second replace failure')
+            return real_replace(src, dst)
+
+        with patch('redcube_ai.native_helpers.ppt_deck.export.os.replace', side_effect=fail_second_dest_replace):
+            with self.assertRaisesRegex(OSError, 'simulated second replace failure'):
+                _commit_artifact_pairs_atomic([(staged_pptx, dest_pptx), (staged_pdf, dest_pdf)])
+
+        self.assertEqual(calls['n'], 1)
+        self.assertEqual(dest_pptx.read_bytes(), b'PPTX_V0')
+        self.assertEqual(dest_pdf.read_bytes(), b'PDF_V0')
+
+        # Successful cross-directory commit promotes both atomically.
+        staged_pptx.write_bytes(b'PPTX_V1')
+        staged_pdf.write_bytes(b'PDF_V1')
+        _commit_artifact_pairs_atomic([(staged_pptx, dest_pptx), (staged_pdf, dest_pdf)])
+        self.assertEqual(dest_pptx.read_bytes(), b'PPTX_V1')
+        self.assertEqual(dest_pdf.read_bytes(), b'PDF_V1')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

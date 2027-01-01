@@ -8,6 +8,7 @@ import {
   buildRednotePostBundle,
   handoffToRednoteSteward,
   inspectRednotePostBundle,
+  withExclusiveLockFile,
 } from '../agent/tools/rednote-post-bundle.mjs';
 import {
   MCP_APP_MIME_TYPE,
@@ -466,4 +467,48 @@ test('SE-011a: slide_editor_inspect_office runs text and issues probes concurren
   const wedgedPid = Number(readFileSync(pidFile, 'utf8').trim());
   assert.ok(wedgedPid > 0);
   assert.throws(() => process.kill(wedgedPid, 0), /ESRCH/);
+});
+
+test('INV-S07-01: withExclusiveLockFile never steals an alive PID lock and serializes dead-PID reclaim', async () => {
+  const ws = mkUserScopedTestWorkspace('slideforge-inv-lock-');
+  const lockPath = path.join(ws, 'shared.lock');
+
+  // Seed a lock owned by THIS alive process with an ancient acquired_at timestamp.
+  writeFileSync(
+    lockPath,
+    JSON.stringify({ pid: process.pid, token: 'alive-old', acquired_at: Date.now() - 120_000 }),
+    'utf8',
+  );
+  await assert.rejects(
+    () => withExclusiveLockFile(lockPath, async () => 'stolen', { staleMs: 10, timeoutMs: 120, pollMs: 15 }),
+    /LOCK_TIMEOUT/,
+  );
+  assert.equal(JSON.parse(readFileSync(lockPath, 'utf8')).token, 'alive-old');
+
+  // Replace with dead PID lock and verify concurrent reclaimers remain strictly mutually exclusive.
+  writeFileSync(
+    lockPath,
+    JSON.stringify({ pid: 999999, token: 'dead-1', acquired_at: Date.now() - 120_000 }),
+    'utf8',
+  );
+  let active = 0;
+  let maxActive = 0;
+  const results = await Promise.all(
+    Array.from({ length: 5 }, (_, i) =>
+      withExclusiveLockFile(
+        lockPath,
+        async () => {
+          active += 1;
+          maxActive = Math.max(maxActive, active);
+          await new Promise((r) => setTimeout(r, 20));
+          active -= 1;
+          return i;
+        },
+        { staleMs: 10, timeoutMs: 3_000, pollMs: 10 },
+      ),
+    ),
+  );
+  assert.equal(maxActive, 1);
+  assert.equal(results.length, 5);
+  assert.equal(existsSync(lockPath), false);
 });
