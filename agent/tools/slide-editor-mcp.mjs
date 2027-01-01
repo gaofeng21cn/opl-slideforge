@@ -509,6 +509,11 @@ export function createSlideEditorMcpDispatcher({ defaultWorkspaceRoot = null, en
         await fsp.mkdir(targetDir, { recursive: true });
 
         return await withDirectorySaveLock(targetDir, async () => {
+          // Re-verify ancestor realpath containment under lock to block symlink swaps between check and write.
+          const realTargetDir = fs.realpathSync(targetDir);
+          if (!isWithinDirectory(wsRoot, realTargetDir)) {
+            throw new Error('Target parent directory escapes authorized workspace_root via symlink.');
+          }
           const rel = path.relative(wsRoot, targetAbs).split(path.sep).join('/');
           if (fs.existsSync(targetAbs) && fs.lstatSync(targetAbs).isSymbolicLink()) {
             throw new Error('Refusing to overwrite symbolic link target.');

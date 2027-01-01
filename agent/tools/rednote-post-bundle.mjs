@@ -76,51 +76,125 @@ function isProcessAlive(pid) {
   }
 }
 
+function readLockSnapshot(lockPath) {
+  try {
+    const st = fs.lstatSync(lockPath);
+    const raw = fs.readFileSync(lockPath, 'utf8');
+    let parsed = null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = null;
+    }
+    return { st, raw, parsed };
+  } catch {
+    return null;
+  }
+}
+
+function isLockEligibleForReclaim(snapshot, staleMs) {
+  if (!snapshot) return false;
+  const { st, parsed } = snapshot;
+  if (parsed && typeof parsed === 'object') {
+    const pid = Number(parsed?.pid);
+    // Never steal a lock held by an alive process based on wall-clock age alone.
+    if (Number.isInteger(pid) && pid > 0) {
+      return !isProcessAlive(pid);
+    }
+    const ageMs = Date.now() - Number(parsed?.acquired_at ?? st.mtimeMs);
+    return ageMs > staleMs;
+  }
+  return Date.now() - st.mtimeMs > staleMs;
+}
+
+function tryWriteLockExclusive(lockPath, token) {
+  const fd = fs.openSync(lockPath, 'wx', 0o600);
+  try {
+    const meta = JSON.stringify({ pid: process.pid, token, acquired_at: Date.now() });
+    fs.writeFileSync(fd, meta, 'utf8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function releaseIfTokenMatches(lockPath, token) {
+  try {
+    const raw = fs.readFileSync(lockPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed?.token === token) {
+      fs.unlinkSync(lockPath);
+    }
+  } catch {
+    // already removed
+  }
+}
+
 export async function withExclusiveLockFile(lockPath, fn, { staleMs = 60_000, timeoutMs = 10_000, pollMs = 25 } = {}) {
   const dir = path.dirname(lockPath);
   await fsp.mkdir(dir, { recursive: true });
   const token = `${process.pid}:${Date.now()}:${randomBytes(4).toString('hex')}`;
+  const reclaimLockPath = `${lockPath}.reclaim`;
   const deadline = Date.now() + timeoutMs;
 
   while (true) {
     try {
-      const fd = fs.openSync(lockPath, 'wx', 0o600);
-      try {
-        const meta = JSON.stringify({ pid: process.pid, token, acquired_at: Date.now() });
-        fs.writeFileSync(fd, meta, 'utf8');
-        fs.fsyncSync(fd);
-      } finally {
-        fs.closeSync(fd);
-      }
+      tryWriteLockExclusive(lockPath, token);
       break;
     } catch (error) {
       if (!error || error.code !== 'EEXIST') {
         throw error;
       }
-      let shouldReclaim = false;
-      try {
-        const raw = fs.readFileSync(lockPath, 'utf8');
-        const parsed = JSON.parse(raw);
-        const ageMs = Date.now() - Number(parsed?.acquired_at ?? 0);
-        if (!isProcessAlive(Number(parsed?.pid)) || ageMs > staleMs) {
-          shouldReclaim = true;
-        }
-      } catch {
+      const snapshot = readLockSnapshot(lockPath);
+      if (isLockEligibleForReclaim(snapshot, staleMs)) {
+        // Serialize stale-lock reclamation via a companion mutex and re-verify inode/token before unlinking.
+        const reclaimToken = `${process.pid}:${Date.now()}:${randomBytes(4).toString('hex')}`;
+        let reclaimAcquired = false;
         try {
-          const st = fs.statSync(lockPath);
-          if (Date.now() - st.mtimeMs > staleMs) {
-            shouldReclaim = true;
+          tryWriteLockExclusive(reclaimLockPath, reclaimToken);
+          reclaimAcquired = true;
+        } catch (reclaimErr) {
+          if (reclaimErr && reclaimErr.code === 'EEXIST') {
+            const reclaimSnap = readLockSnapshot(reclaimLockPath);
+            if (isLockEligibleForReclaim(reclaimSnap, staleMs) && reclaimSnap) {
+              // Last-resort dead reclaimer cleanup only when PID is dead or corrupt past staleMs.
+              const curAge = Date.now() - reclaimSnap.st.mtimeMs;
+              const reclaimPid = Number(reclaimSnap.parsed?.pid);
+              if (!isProcessAlive(reclaimPid) && curAge > Math.min(staleMs, 5_000)) {
+                try {
+                  fs.unlinkSync(reclaimLockPath);
+                } catch {
+                  // lost race
+                }
+              }
+            }
           }
-        } catch {
-          // lock disappeared
         }
-      }
-      if (shouldReclaim) {
-        try {
-          fs.unlinkSync(lockPath);
-          continue;
-        } catch {
-          // raced with another reclaimer
+        if (reclaimAcquired) {
+          try {
+            const current = readLockSnapshot(lockPath);
+            const sameInode = current && current.st.ino === snapshot.st.ino && current.st.dev === snapshot.st.dev;
+            const sameToken = current && (
+              snapshot.parsed?.token != null
+                ? current.parsed?.token === snapshot.parsed?.token
+                : current.raw === snapshot.raw
+            );
+            if (sameInode && sameToken && isLockEligibleForReclaim(current, staleMs)) {
+              fs.unlinkSync(lockPath);
+              try {
+                tryWriteLockExclusive(lockPath, token);
+                break;
+              } catch (acquireErr) {
+                if (!acquireErr || acquireErr.code !== 'EEXIST') {
+                  throw acquireErr;
+                }
+              }
+            }
+          } catch {
+            // raced with lock holder cleanup
+          } finally {
+            releaseIfTokenMatches(reclaimLockPath, reclaimToken);
+          }
         }
       }
       if (Date.now() >= deadline) {
@@ -133,15 +207,7 @@ export async function withExclusiveLockFile(lockPath, fn, { staleMs = 60_000, ti
   try {
     return await fn();
   } finally {
-    try {
-      const raw = fs.readFileSync(lockPath, 'utf8');
-      const parsed = JSON.parse(raw);
-      if (parsed?.token === token) {
-        fs.unlinkSync(lockPath);
-      }
-    } catch {
-      // already removed
-    }
+    releaseIfTokenMatches(lockPath, token);
   }
 }
 

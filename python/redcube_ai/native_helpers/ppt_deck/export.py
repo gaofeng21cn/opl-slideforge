@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 import argparse
+from contextlib import ExitStack, contextmanager
+import fcntl
 from io import BytesIO
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
+import uuid
 from pathlib import Path
+from typing import Iterator
 
 from PIL import Image
 from pptx import Presentation
@@ -44,6 +49,146 @@ def _atomic_write_via_temp(target: Path, writer_fn) -> None:
         except OSError:
             pass
         raise
+
+
+def _sync_directory(directory: Path) -> None:
+    try:
+        dir_fd = os.open(str(directory), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+@contextmanager
+def _exclusive_export_lock(targets: list[Path]) -> Iterator[None]:
+    lock_paths = sorted({t.parent / f".{t.name}.export.lock" for t in targets}, key=lambda p: str(p))
+    with ExitStack() as stack:
+        for lp in lock_paths:
+            lp.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(lp), os.O_CREAT | os.O_RDWR, 0o600)
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            stack.callback(fcntl.flock, fd, fcntl.LOCK_UN)
+        yield
+
+
+def _create_backup(dest: Path, backup_dir: Path) -> Path:
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    backup_path = backup_dir / f"old-{uuid.uuid4().hex}-{dest.name}"
+    try:
+        os.link(dest, backup_path)
+    except OSError:
+        shutil.copy2(dest, backup_path)
+        with backup_path.open("rb+") as handle:
+            handle.flush()
+            os.fsync(handle.fileno())
+    return backup_path
+
+
+def _commit_artifact_pairs_atomic(pairs: list[tuple[Path, Path]]) -> None:
+    """Commit one or more (staged, target) files atomically with rollback journal and cross-dir support."""
+    targets = [dest for _, dest in pairs]
+    pending_journal = targets[0].parent / f".{targets[0].stem}.export.pending.json"
+    with _exclusive_export_lock(targets):
+        # Recover any interrupted prior commit before staging a new delivery.
+        if pending_journal.is_file():
+            try:
+                old_doc = json.loads(pending_journal.read_text(encoding="utf-8"))
+                for entry in old_doc.get("entries", []):
+                    dest = Path(entry["dest"])
+                    backup = Path(entry["backup"]) if entry.get("backup") else None
+                    new_tag = Path(entry["new_marker"]) if entry.get("new_marker") else None
+                    if new_tag and new_tag.exists() and dest.exists():
+                        try:
+                            if not dest.samefile(new_tag):
+                                continue
+                        except OSError:
+                            continue
+                    if backup and backup.exists():
+                        os.replace(backup, dest)
+                    elif entry.get("existed") is False and new_tag and new_tag.exists() and dest.exists():
+                        dest.unlink(missing_ok=True)
+                    if new_tag:
+                        new_tag.unlink(missing_ok=True)
+                for bdir in {Path(e["backup_dir"]) for e in old_doc.get("entries", []) if e.get("backup_dir")}:
+                    shutil.rmtree(bdir, ignore_errors=True)
+            finally:
+                pending_journal.unlink(missing_ok=True)
+                _sync_directory(pending_journal.parent)
+
+        backup_dirs: list[Path] = []
+        journal_entries: list[dict[str, object]] = []
+        replaced: list[tuple[Path, Path | None, bool, Path | None]] = []
+        try:
+            for staged, dest in pairs:
+                with staged.open("rb") as handle:
+                    os.fsync(handle.fileno())
+                bdir = dest.parent / f".{dest.name}.rollback-{uuid.uuid4().hex[:8]}"
+                bdir.mkdir(parents=True, exist_ok=True)
+                backup_dirs.append(bdir)
+                new_marker: Path | None = None
+                try:
+                    marker_cand = bdir / f"new-{dest.name}"
+                    os.link(staged, marker_cand)
+                    new_marker = marker_cand
+                except OSError:
+                    new_marker = None
+                existed = dest.exists()
+                backup_path = _create_backup(dest, bdir) if existed else None
+                _sync_directory(bdir)
+                journal_entries.append({
+                    "dest": str(dest),
+                    "backup": str(backup_path) if backup_path else None,
+                    "new_marker": str(new_marker) if new_marker else None,
+                    "backup_dir": str(bdir),
+                    "existed": existed,
+                })
+            tmp_journal = pending_journal.with_name(f".{pending_journal.name}.tmp-{os.getpid()}")
+            tmp_journal.write_text(json.dumps({"entries": journal_entries}), encoding="utf-8")
+            with tmp_journal.open("rb+") as handle:
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_journal, pending_journal)
+            _sync_directory(pending_journal.parent)
+
+            for (staged, dest), entry in zip(pairs, journal_entries):
+                os.replace(staged, dest)
+                replaced.append((
+                    dest,
+                    Path(entry["backup"]) if entry["backup"] else None,
+                    bool(entry["existed"]),
+                    Path(entry["new_marker"]) if entry["new_marker"] else None,
+                ))
+            for dest in targets:
+                _sync_directory(dest.parent)
+        except BaseException:
+            for dest, backup_path, existed, new_marker in reversed(replaced):
+                try:
+                    if new_marker and new_marker.exists() and dest.exists():
+                        if not dest.samefile(new_marker):
+                            continue
+                    if backup_path and backup_path.exists():
+                        os.replace(backup_path, dest)
+                    elif not existed:
+                        dest.unlink(missing_ok=True)
+                    _sync_directory(dest.parent)
+                except OSError:
+                    pass
+            pending_journal.unlink(missing_ok=True)
+            for bdir in backup_dirs:
+                shutil.rmtree(bdir, ignore_errors=True)
+            _sync_directory(pending_journal.parent)
+            raise
+        else:
+            pending_journal.unlink(missing_ok=True)
+            for bdir in backup_dirs:
+                shutil.rmtree(bdir, ignore_errors=True)
+            _sync_directory(pending_journal.parent)
 
 
 def _stage_temp_artifact(target: Path) -> Path:
@@ -187,12 +332,15 @@ def main() -> None:
             build_pdf(pages, staged_pdf)
             pdf_readback = readback_pdf(staged_pdf, len(pages), pages)
 
-        os.replace(staged_pptx, output_pptx)
-        staged_pptx = None
+        pairs = [(staged_pptx, output_pptx)]
         if output_pdf and staged_pdf is not None:
-            os.replace(staged_pdf, output_pdf)
-            staged_pdf = None
+            pairs.append((staged_pdf, output_pdf))
+        _commit_artifact_pairs_atomic(pairs)
+        staged_pptx = None
+        staged_pdf = None
     except (ValueError, TypeError, KeyError, OSError) as error:
+        fail(f'Export rejected: {error}')
+    finally:
         for temp_candidate in (staged_pptx, staged_pdf):
             if temp_candidate is not None:
                 try:
@@ -200,7 +348,6 @@ def main() -> None:
                         temp_candidate.unlink()
                 except OSError:
                     pass
-        fail(f'Export rejected: {error}')
 
     result = {
         'status': 'completed',
