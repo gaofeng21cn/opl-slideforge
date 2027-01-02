@@ -2,6 +2,7 @@
 import atexit
 import hashlib
 import json
+import os
 import platform
 import shutil
 import subprocess
@@ -155,28 +156,62 @@ def clean_render_outputs(preview_dir: Path, pdf_target: Path) -> None:
 
 _LO_PROFILE_LOCK = threading.Lock()
 _LO_PROFILE_RUN_LOCK = threading.Lock()
+_LO_PROFILE_DIRS: dict[str, Path] = {}
 _LO_PROFILE_DIR: Path | None = None
 _LO_PROFILE_CLEANUP_REGISTERED = False
+_DEFAULT_LIBREOFFICE_TIMEOUT_SEC = 120.0
 
 
-def _cleanup_libreoffice_profile_dir() -> None:
+def _resolve_libreoffice_timeout_sec() -> float:
+    raw = os.environ.get('OPL_LIBREOFFICE_TIMEOUT_SEC', '').strip()
+    if not raw:
+        return _DEFAULT_LIBREOFFICE_TIMEOUT_SEC
+    try:
+        parsed = float(raw)
+        return parsed if parsed > 0 else _DEFAULT_LIBREOFFICE_TIMEOUT_SEC
+    except ValueError:
+        return _DEFAULT_LIBREOFFICE_TIMEOUT_SEC
+
+
+def _libreoffice_profile_key(fontconfig_file: Path | str | None = None) -> str:
+    raw = str(fontconfig_file).strip() if fontconfig_file else os.environ.get('FONTCONFIG_FILE', '').strip()
+    if not raw:
+        return 'default'
+    resolved = str(Path(raw).expanduser().resolve(strict=False))
+    return hashlib.sha256(resolved.encode('utf-8')).hexdigest()[:16]
+
+
+def _cleanup_libreoffice_profile_dir(profile_key: str | None = None) -> None:
     global _LO_PROFILE_DIR
+    profiles: list[Path] = []
     with _LO_PROFILE_LOCK:
-        profile = _LO_PROFILE_DIR
-        _LO_PROFILE_DIR = None
-    if profile is not None:
+        if profile_key is None:
+            profiles = list(_LO_PROFILE_DIRS.values())
+            _LO_PROFILE_DIRS.clear()
+            _LO_PROFILE_DIR = None
+        else:
+            removed = _LO_PROFILE_DIRS.pop(profile_key, None)
+            if removed is not None:
+                profiles.append(removed)
+                if _LO_PROFILE_DIR == removed:
+                    _LO_PROFILE_DIR = next(reversed(_LO_PROFILE_DIRS.values()), None)
+    for profile in profiles:
         shutil.rmtree(profile, ignore_errors=True)
 
 
-def _get_libreoffice_profile_dir() -> Path:
+def _get_libreoffice_profile_dir(fontconfig_file: Path | str | None = None) -> Path:
     global _LO_PROFILE_DIR, _LO_PROFILE_CLEANUP_REGISTERED
+    key = _libreoffice_profile_key(fontconfig_file)
     with _LO_PROFILE_LOCK:
-        if _LO_PROFILE_DIR is None or not _LO_PROFILE_DIR.is_dir():
-            _LO_PROFILE_DIR = Path(tempfile.mkdtemp(prefix='slideforge-lo-profile-'))
+        profile = _LO_PROFILE_DIRS.get(key)
+        if profile is None or not profile.is_dir():
+            profile = Path(tempfile.mkdtemp(prefix=f'slideforge-lo-profile-{key}-'))
+            _LO_PROFILE_DIRS[key] = profile
             if not _LO_PROFILE_CLEANUP_REGISTERED:
                 atexit.register(_cleanup_libreoffice_profile_dir)
                 _LO_PROFILE_CLEANUP_REGISTERED = True
-        return _LO_PROFILE_DIR
+        _LO_PROFILE_DIR = profile
+        return profile
 
 
 def _render_pdf_pages_in_process(pdf_file: Path, preview_dir: Path, *, dpi: int = 144) -> list[Path] | None:
@@ -242,24 +277,31 @@ def _render_pdf_pages_in_process(pdf_file: Path, preview_dir: Path, *, dpi: int 
 def render_pptx_to_pdf(output_pptx: Path, pdf_target: Path, renderer: dict) -> None:
     pdf_target.parent.mkdir(parents=True, exist_ok=True)
     convert_dir = pdf_target.parent
+    timeout_sec = _resolve_libreoffice_timeout_sec()
     with _LO_PROFILE_RUN_LOCK:
+        profile_key = _libreoffice_profile_key()
         profile_dir = _get_libreoffice_profile_dir()
-        completed = subprocess.run(
-            [
-                renderer['soffice'],
-                '--headless',
-                '--norestore',
-                f'-env:UserInstallation={profile_dir.as_uri()}',
-                '--convert-to',
-                'pdf',
-                '--outdir',
-                str(convert_dir),
-                str(output_pptx),
-            ],
-            text=True,
-            capture_output=True,
-            check=False,
-        )
+        try:
+            completed = subprocess.run(
+                [
+                    renderer['soffice'],
+                    '--headless',
+                    '--norestore',
+                    f'-env:UserInstallation={profile_dir.as_uri()}',
+                    '--convert-to',
+                    'pdf',
+                    '--outdir',
+                    str(convert_dir),
+                    str(output_pptx),
+                ],
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=timeout_sec,
+            )
+        except subprocess.TimeoutExpired:
+            _cleanup_libreoffice_profile_dir(profile_key)
+            fail(f'true PPTX render proof timed out after {timeout_sec:g}s via LibreOffice headless')
     if completed.returncode != 0:
         stderr = safe_text(completed.stderr) or safe_text(completed.stdout) or 'unknown LibreOffice error'
         fail(f'true PPTX render proof failed via LibreOffice headless: {stderr}')

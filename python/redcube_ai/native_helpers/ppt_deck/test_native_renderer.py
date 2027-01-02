@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -127,7 +128,7 @@ class NativePptLibreOfficeRendererTest(unittest.TestCase):
                     'pdftoppm': '/usr/local/bin/pdftoppm',
                 }.get(name)
 
-            def fake_run(command, text, capture_output, check):
+            def fake_run(command, text, capture_output, check, timeout=None, **kwargs):
                 if command[:2] == ['/usr/local/bin/soffice', '--version']:
                     return native_render_proof.subprocess.CompletedProcess(command, 0, stdout='LibreOffice 24.2.0\n', stderr='')
                 if command[:2] == ['/usr/local/bin/pdftoppm', '-v']:
@@ -186,7 +187,7 @@ class NativePptLibreOfficeRendererTest(unittest.TestCase):
             pdf_b = root / 'b' / 'proof.pdf'
             renderer = {'soffice': '/usr/local/bin/soffice', 'pdftoppm': '/usr/local/bin/pdftoppm'}
 
-            def fake_run(command, text, capture_output, check):
+            def fake_run(command, text, capture_output, check, timeout=None, **kwargs):
                 commands.append(command)
                 out_dir = Path(command[command.index('--outdir') + 1])
                 (out_dir / 'deck.pdf').write_bytes(b'%PDF-1.4')
@@ -268,6 +269,75 @@ class NativePptLibreOfficeRendererTest(unittest.TestCase):
 
                 native_render_proof._cleanup_libreoffice_profile_dir()
                 self.assertFalse(profile_path.exists())
+            finally:
+                native_render_proof._cleanup_libreoffice_profile_dir()
+
+    def test_libreoffice_profile_keys_by_fontconfig_and_rebuilds_on_timeout(self):
+        native_render_proof._cleanup_libreoffice_profile_dir()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            pptx = root / 'deck.pptx'
+            pptx.write_bytes(b'pptx')
+            fc_a = root / 'fc-a.conf'
+            fc_b = root / 'fc-b.conf'
+            fc_a.write_text('<fontconfig/>', encoding='utf-8')
+            fc_b.write_text('<fontconfig/>', encoding='utf-8')
+            renderer = {'soffice': '/usr/local/bin/soffice', 'pdftoppm': '/usr/local/bin/pdftoppm'}
+
+            try:
+                with mock.patch.dict(os.environ, {'FONTCONFIG_FILE': str(fc_a)}, clear=False):
+                    prof_a1 = native_render_proof._get_libreoffice_profile_dir()
+                    self.assertEqual(native_render_proof._LO_PROFILE_DIR, prof_a1)
+                    prof_a2 = native_render_proof._get_libreoffice_profile_dir()
+                    self.assertEqual(prof_a1, prof_a2)
+                with mock.patch.dict(os.environ, {'FONTCONFIG_FILE': str(fc_b)}, clear=False):
+                    prof_b = native_render_proof._get_libreoffice_profile_dir()
+                    self.assertNotEqual(prof_a1, prof_b)
+                    self.assertEqual(native_render_proof._LO_PROFILE_DIR, prof_b)
+
+                self.assertTrue(prof_a1.is_dir())
+                self.assertTrue(prof_b.is_dir())
+                native_render_proof._cleanup_libreoffice_profile_dir()
+                self.assertFalse(prof_a1.exists())
+                self.assertFalse(prof_b.exists())
+                self.assertIsNone(native_render_proof._LO_PROFILE_DIR)
+
+                seen_profiles: list[Path] = []
+                seen_timeouts: list[float | None] = []
+                attempt = {'count': 0}
+
+                def timeout_then_succeed(command, text, capture_output, check, timeout=None, **kwargs):
+                    seen_timeouts.append(timeout)
+                    seen_profiles.append(native_render_proof._LO_PROFILE_DIR)
+                    attempt['count'] += 1
+                    if attempt['count'] == 1:
+                        raise native_render_proof.subprocess.TimeoutExpired(command, timeout or 1.0)
+                    out_dir = Path(command[command.index('--outdir') + 1])
+                    (out_dir / 'deck.pdf').write_bytes(b'%PDF-1.4')
+                    return native_render_proof.subprocess.CompletedProcess(command, 0, stdout='', stderr='')
+
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {'FONTCONFIG_FILE': str(fc_a), 'OPL_LIBREOFFICE_TIMEOUT_SEC': '15'},
+                        clear=False,
+                    ),
+                    mock.patch.object(native_render_proof.subprocess, 'run', side_effect=timeout_then_succeed),
+                ):
+                    with mock.patch('sys.stderr') as stderr, self.assertRaises(SystemExit):
+                        native_render_proof.render_pptx_to_pdf(pptx, root / 'out1' / 'proof.pdf', renderer)
+                    err_msg = ''.join(call.args[0] for call in stderr.write.call_args_list if call.args)
+                    self.assertIn('timed out after 15s', err_msg)
+                    timed_out_profile = seen_profiles[0]
+                    self.assertIsNotNone(timed_out_profile)
+                    self.assertFalse(timed_out_profile.exists())
+
+                    native_render_proof.render_pptx_to_pdf(pptx, root / 'out2' / 'proof.pdf', renderer)
+                    rebuilt_profile = seen_profiles[1]
+                    self.assertIsNotNone(rebuilt_profile)
+                    self.assertNotEqual(timed_out_profile, rebuilt_profile)
+                    self.assertTrue(rebuilt_profile.is_dir())
+                    self.assertEqual(seen_timeouts, [15.0, 15.0])
             finally:
                 native_render_proof._cleanup_libreoffice_profile_dir()
 
