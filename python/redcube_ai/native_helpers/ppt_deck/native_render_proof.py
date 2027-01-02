@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
+import atexit
 import hashlib
 import json
 import platform
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 from pathlib import Path
 
 from PIL import Image
@@ -150,23 +153,113 @@ def clean_render_outputs(preview_dir: Path, pdf_target: Path) -> None:
         pdf_target.unlink()
 
 
+_LO_PROFILE_LOCK = threading.Lock()
+_LO_PROFILE_RUN_LOCK = threading.Lock()
+_LO_PROFILE_DIR: Path | None = None
+_LO_PROFILE_CLEANUP_REGISTERED = False
+
+
+def _cleanup_libreoffice_profile_dir() -> None:
+    global _LO_PROFILE_DIR
+    with _LO_PROFILE_LOCK:
+        profile = _LO_PROFILE_DIR
+        _LO_PROFILE_DIR = None
+    if profile is not None:
+        shutil.rmtree(profile, ignore_errors=True)
+
+
+def _get_libreoffice_profile_dir() -> Path:
+    global _LO_PROFILE_DIR, _LO_PROFILE_CLEANUP_REGISTERED
+    with _LO_PROFILE_LOCK:
+        if _LO_PROFILE_DIR is None or not _LO_PROFILE_DIR.is_dir():
+            _LO_PROFILE_DIR = Path(tempfile.mkdtemp(prefix='slideforge-lo-profile-'))
+            if not _LO_PROFILE_CLEANUP_REGISTERED:
+                atexit.register(_cleanup_libreoffice_profile_dir)
+                _LO_PROFILE_CLEANUP_REGISTERED = True
+        return _LO_PROFILE_DIR
+
+
+def _render_pdf_pages_in_process(pdf_file: Path, preview_dir: Path, *, dpi: int = 144) -> list[Path] | None:
+    scale = dpi / 72.0
+    try:
+        import pypdfium2 as pdfium  # type: ignore[import-not-found]
+    except ImportError:
+        pdfium = None
+    if pdfium is not None:
+        doc = pdfium.PdfDocument(str(pdf_file))
+        try:
+            page_count = len(doc)
+            if page_count == 0:
+                return []
+            digits = max(1, len(str(page_count)))
+            rendered: list[Path] = []
+            for index in range(page_count):
+                page = doc[index]
+                bitmap = None
+                image = None
+                try:
+                    bitmap = page.render(scale=scale)
+                    image = bitmap.to_pil()
+                    out_path = preview_dir / f'slide-{index + 1:0{digits}d}.png'
+                    image.save(out_path, format='PNG')
+                    rendered.append(out_path)
+                finally:
+                    if image is not None and hasattr(image, 'close'):
+                        image.close()
+                    if bitmap is not None and hasattr(bitmap, 'close'):
+                        bitmap.close()
+                    if hasattr(page, 'close'):
+                        page.close()
+            return rendered
+        finally:
+            if hasattr(doc, 'close'):
+                doc.close()
+
+    try:
+        import fitz  # type: ignore[import-not-found]
+    except ImportError:
+        fitz = None
+    if fitz is not None:
+        doc = fitz.open(str(pdf_file))
+        try:
+            page_count = len(doc)
+            if page_count == 0:
+                return []
+            digits = max(1, len(str(page_count)))
+            matrix = fitz.Matrix(scale, scale)
+            rendered = []
+            for index, page in enumerate(doc):
+                pix = page.get_pixmap(matrix=matrix)
+                out_path = preview_dir / f'slide-{index + 1:0{digits}d}.png'
+                pix.save(str(out_path))
+                rendered.append(out_path)
+            return rendered
+        finally:
+            doc.close()
+    return None
+
+
 def render_pptx_to_pdf(output_pptx: Path, pdf_target: Path, renderer: dict) -> None:
     pdf_target.parent.mkdir(parents=True, exist_ok=True)
     convert_dir = pdf_target.parent
-    completed = subprocess.run(
-        [
-            renderer['soffice'],
-            '--headless',
-            '--convert-to',
-            'pdf',
-            '--outdir',
-            str(convert_dir),
-            str(output_pptx),
-        ],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    with _LO_PROFILE_RUN_LOCK:
+        profile_dir = _get_libreoffice_profile_dir()
+        completed = subprocess.run(
+            [
+                renderer['soffice'],
+                '--headless',
+                '--norestore',
+                f'-env:UserInstallation={profile_dir.as_uri()}',
+                '--convert-to',
+                'pdf',
+                '--outdir',
+                str(convert_dir),
+                str(output_pptx),
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
     if completed.returncode != 0:
         stderr = safe_text(completed.stderr) or safe_text(completed.stdout) or 'unknown LibreOffice error'
         fail(f'true PPTX render proof failed via LibreOffice headless: {stderr}')
@@ -182,6 +275,18 @@ def render_pptx_to_pdf(output_pptx: Path, pdf_target: Path, renderer: dict) -> N
 def render_png_from_pdf(pdf_file: Path, preview_dir: Path, renderer: dict) -> list[Path]:
     if not pdf_file.exists():
         fail(f'LibreOffice PDF render output missing before Poppler conversion: {pdf_file}')
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    for stale in preview_dir.glob('slide-*.png'):
+        if stale.is_file():
+            stale.unlink()
+    try:
+        in_process = _render_pdf_pages_in_process(pdf_file, preview_dir, dpi=144)
+        if in_process is not None:
+            return in_process
+    except Exception:
+        for partial in preview_dir.glob('slide-*.png'):
+            if partial.is_file():
+                partial.unlink()
     prefix = preview_dir / 'slide'
     completed = subprocess.run(
         [renderer['pdftoppm'], '-png', '-r', '144', str(pdf_file), str(prefix)],

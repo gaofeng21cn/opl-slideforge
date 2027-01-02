@@ -172,6 +172,105 @@ class NativePptLibreOfficeRendererTest(unittest.TestCase):
             self.assertEqual(slides[0]['render_provenance']['preview_screenshot_dimensions'], {'width': 32, 'height': 18})
             self.assertFalse(slides[0]['synthetic_preview'])
 
+    def test_profile_reuse_and_in_process_pdf_rasterizers(self):
+        import sys
+        import types
+
+        native_render_proof._cleanup_libreoffice_profile_dir()
+        commands = []
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            pptx = root / 'deck.pptx'
+            pptx.write_bytes(b'pptx')
+            pdf_a = root / 'a' / 'proof.pdf'
+            pdf_b = root / 'b' / 'proof.pdf'
+            renderer = {'soffice': '/usr/local/bin/soffice', 'pdftoppm': '/usr/local/bin/pdftoppm'}
+
+            def fake_run(command, text, capture_output, check):
+                commands.append(command)
+                out_dir = Path(command[command.index('--outdir') + 1])
+                (out_dir / 'deck.pdf').write_bytes(b'%PDF-1.4')
+                return native_render_proof.subprocess.CompletedProcess(command, 0, stdout='', stderr='')
+
+            try:
+                with mock.patch.object(native_render_proof.subprocess, 'run', side_effect=fake_run):
+                    native_render_proof.render_pptx_to_pdf(pptx, pdf_a, renderer)
+                    native_render_proof.render_pptx_to_pdf(pptx, pdf_b, renderer)
+                profiles = [[arg for arg in cmd if arg.startswith('-env:UserInstallation=')][0] for cmd in commands]
+                self.assertEqual(profiles[0], profiles[1])
+                self.assertIn('--norestore', commands[0])
+                profile_path = native_render_proof._LO_PROFILE_DIR
+                self.assertIsNotNone(profile_path)
+                self.assertTrue(profile_path.is_dir())
+
+                class FakeImage:
+                    def save(self, path, format='PNG'):
+                        path.write_bytes(b'pdfium-png')
+                    def close(self):
+                        pass
+
+                class FakeBitmap:
+                    def to_pil(self):
+                        return FakeImage()
+                    def close(self):
+                        pass
+
+                class FakePage:
+                    def render(self, scale):
+                        return FakeBitmap()
+                    def close(self):
+                        pass
+
+                class FakeDoc:
+                    def __init__(self, _path):
+                        pass
+                    def __len__(self):
+                        return 2
+                    def __getitem__(self, _idx):
+                        return FakePage()
+                    def close(self):
+                        pass
+
+                fake_pdfium = types.SimpleNamespace(PdfDocument=FakeDoc)
+                with (
+                    mock.patch.dict(sys.modules, {'pypdfium2': fake_pdfium, 'fitz': None}),
+                    mock.patch.object(native_render_proof.subprocess, 'run') as run_pdfium,
+                ):
+                    pages = native_render_proof.render_png_from_pdf(pdf_a, root / 'preview-pdfium', renderer)
+                run_pdfium.assert_not_called()
+                self.assertEqual([p.name for p in pages], ['slide-1.png', 'slide-2.png'])
+
+                class FakePix:
+                    def save(self, path):
+                        Path(path).write_bytes(b'fitz-png')
+
+                class FakeFitzPage:
+                    def get_pixmap(self, matrix):
+                        return FakePix()
+
+                class FakeFitzDoc:
+                    def __len__(self):
+                        return 1
+                    def __iter__(self):
+                        return iter([FakeFitzPage()])
+                    def close(self):
+                        pass
+
+                fake_fitz = types.SimpleNamespace(Matrix=lambda x, y: (x, y), open=lambda _p: FakeFitzDoc())
+                with (
+                    mock.patch.dict(sys.modules, {'pypdfium2': None, 'fitz': fake_fitz}),
+                    mock.patch.object(native_render_proof.subprocess, 'run') as run_fitz,
+                ):
+                    pages = native_render_proof.render_png_from_pdf(pdf_a, root / 'preview-fitz', renderer)
+                run_fitz.assert_not_called()
+                self.assertEqual([p.name for p in pages], ['slide-1.png'])
+                self.assertEqual(pages[0].read_bytes(), b'fitz-png')
+
+                native_render_proof._cleanup_libreoffice_profile_dir()
+                self.assertFalse(profile_path.exists())
+            finally:
+                native_render_proof._cleanup_libreoffice_profile_dir()
+
 
 if __name__ == '__main__':
     unittest.main()
